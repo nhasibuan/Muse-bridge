@@ -1,0 +1,82 @@
+#!/bin/bash
+# muse-queue-shell: forced command for the courier's SSH key on the bastion.
+# Installed at /usr/local/bin/muse-queue-shell (root:root 755), referenced from
+# musequeue's authorized_keys as: command="/usr/local/bin/muse-queue-shell",restrict
+# Whitelist only. Anything else -> "denied", exit 111. No shell escapes.
+set -u
+Q="${MUSE_BRIDGE_QUEUE:-/opt/muse-bridge/queue}"
+ID_RE='^[0-9a-f]{32}$'
+
+deny() { echo "denied: $1" >&2; exit 111; }
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+case "$cmd" in
+  "echo ok")
+    echo ok
+    ;;
+  "poll")
+    # First line: VPS epoch (staleness is judged against THIS clock, not the worker's).
+    # Remaining lines: pending order ids (without .json).
+    date +%s
+    ls -1 "$Q/pending" 2>/dev/null | sed 's/\.json$//'
+    ;;
+  "ls pending")
+    ls -1 "$Q/pending" 2>/dev/null | sed 's/\.json$//'
+    ;;
+  "ls done")
+    ls -1 "$Q/done" 2>/dev/null | sed 's/\.json$//'
+    ;;
+  "cat pending "*)
+    id="${cmd#cat pending }"
+    [[ "$id" =~ $ID_RE ]] || deny "bad id"
+    cat "$Q/pending/$id.json"
+    ;;
+  "cat done "*)
+    # Read-back verification for the worker: confirm what was just written
+    # before the bridge consumes it. "No such file" means the bridge already
+    # picked it up — treat as delivered.
+    id="${cmd#cat done }"
+    [[ "$id" =~ $ID_RE ]] || deny "bad id"
+    cat "$Q/done/$id.json"
+    ;;
+  "rm pending "*)
+    id="${cmd#rm pending }"
+    [[ "$id" =~ $ID_RE ]] || deny "bad id"
+    rm -f "$Q/pending/$id.json" && echo removed
+    ;;
+  "put done "*)
+    # Atomic write: stdin -> mktemp -> JSON validation -> rename.
+    id="${cmd#put done }"
+    [[ "$id" =~ $ID_RE ]] || deny "bad id"
+    tmp="$(mktemp "$Q/done/.tmp.XXXXXX")" || deny "mktemp failed"
+    cat > "$tmp"
+    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp" \
+      || { rm -f "$tmp"; deny "invalid json"; }
+    # The bridge runs as user 'musebridge' (not musequeue): the done file must
+    # be group-readable, otherwise the bridge gets PermissionError, reads
+    # nothing, and returns "worker returned empty answer".
+    chmod 640 "$tmp"
+    mv "$tmp" "$Q/done/$id.json" && echo stored
+    ;;
+  "date +%s")
+    date +%s
+    ;;
+  "df -h")
+    df -h
+    ;;
+  "free -m")
+    free -m
+    ;;
+  "uptime")
+    uptime
+    ;;
+  "ss -tln")
+    ss -tln
+    ;;
+  "systemctl is-active muse-bridge")
+    systemctl is-active muse-bridge
+    ;;
+  *)
+    deny "command not in whitelist"
+    ;;
+esac
